@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
-from typing import Callable, List, Literal, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Type, Union
 
 import fsspec
 import numpy as np
@@ -34,7 +34,12 @@ class RFDETR_ModelSpec(DetectionModelSpec):
     task: TaskName = "detect"
     preprocess_input: Union[Callable[[List[np.ndarray]], List[np.ndarray]], str, Path, None] = None
     device: Optional[str] = None
-    optimize_for_inference: bool = False
+    # rfdetr>=1.12: use model.inference() → predictor.predict() (faster; silences the
+    # "not optimized for inference" warning). Set False to call model.predict() directly.
+    optimize_for_inference: bool = True
+    # None → compile on CUDA, eager elsewhere. Ignored when optimize_for_inference is False.
+    inference_compile: Optional[bool] = None
+    inference_batch_size: int = 1
 
     @property
     def runtime_cls(self) -> Type["RFDETRRuntime"]:
@@ -89,7 +94,7 @@ class RFDETRRuntime(DetectionRuntime):
         if not isinstance(model_spec, RFDETR_ModelSpec):
             raise ValueError(f"RFDETRRuntime got unknown DetectionModelSpec: {type(model_spec)}")
 
-        self.class_names = _load_names_list(model_spec.class_names)
+        self.class_names: Optional[np.ndarray] = _load_names_list(model_spec.class_names)
         self._task: TaskName = model_spec.task
         self._variant = _normalize_variant(model_spec.variant)
         self._input_size = self._resolve_input_size(model_spec.input_size)
@@ -102,9 +107,11 @@ class RFDETRRuntime(DetectionRuntime):
         else:
             self._preprocess_input = model_spec.preprocess_input
 
-        self.model = self._load_model(model_spec)
+        self.model: Any = self._load_model(model_spec)
+        self._predictor: Any = self._build_predictor(self.model, model_spec)
         if self.class_names is None:
             self.class_names = self._class_names_from_model()
+        self._class_id_to_name: Dict[int, str] = self._resolve_class_id_to_name()
 
     @staticmethod
     def _resolve_input_size(input_size: Optional[Union[int, Tuple[int, int]]]) -> Tuple[int, int]:
@@ -164,24 +171,81 @@ class RFDETRRuntime(DetectionRuntime):
             )
 
         weights_path = self._materialize_weights(model_spec.model_path)
-        ctor_kwargs: dict = {"pretrain_weights": str(weights_path)}
+        # Fine-tuned ACI/datapipe checkpoints often contain custom pickle objects;
+        # rfdetr 1.12+ defaults to weights_only=True and requires an explicit trust flag.
+        ctor_kwargs: dict = {"pretrain_weights": str(weights_path), "trust_checkpoint": True}
         if self.class_names is not None and len(self.class_names) > 0:
             # Match the fine-tuned head size; RF-DETR pretrained defaults to 90 COCO classes.
             ctor_kwargs["num_classes"] = int(len(self.class_names))
         if self._input_size[0] == self._input_size[1]:
             ctor_kwargs["resolution"] = int(self._input_size[0])
-        model = variant_to_ctor[self._variant](**ctor_kwargs)
-        if model_spec.optimize_for_inference:
-            try:
-                model.optimize_for_inference(compile=True, batch_size=1)
-            except Exception:
-                pass
-        return model
+        return variant_to_ctor[self._variant](**ctor_kwargs)
+
+    @staticmethod
+    def _should_compile(model_spec: RFDETR_ModelSpec) -> bool:
+        if model_spec.inference_compile is not None:
+            return bool(model_spec.inference_compile)
+        device = (model_spec.device or "").lower().strip()
+        if device.startswith("cpu"):
+            return False
+        if device.startswith("cuda") or device.startswith("mps"):
+            return True
+        try:
+            import torch
+
+            return bool(torch.cuda.is_available())
+        except Exception:
+            return False
+
+    def _build_predictor(self, model: Any, model_spec: RFDETR_ModelSpec) -> Any:
+        """rfdetr 1.12+: ``model.inference()`` returns an optimized predictor snapshot."""
+        if not model_spec.optimize_for_inference:
+            return None
+        inference = getattr(model, "inference", None)
+        if not callable(inference):
+            return None
+        batch_size = max(1, int(model_spec.inference_batch_size or 1))
+        try:
+            return inference(
+                compile=self._should_compile(model_spec),
+                batch_size=batch_size,
+            )
+        except Exception:
+            # Keep serving on model.predict() if compile/export fails on this host.
+            return None
+
+    def _predict_runner(self) -> Any:
+        return self._predictor if self._predictor is not None else self.model
+
+    @staticmethod
+    def _resolve_weights_uri(model_path: Union[str, Path]) -> str:
+        """Map datapipe ``bridge_model.json`` passports to the real ``.pth`` URI.
+
+        ACI stores ``model_path`` as ``…/bridge_model.json`` (passport with
+        ``checkpoint`` + ``sha256``). RF-DETR must load the sibling weights file,
+        not the JSON itself.
+        """
+        path_str = str(model_path)
+        clean = path_str.split("?")[0]
+        if Path(clean).name != "bridge_model.json":
+            return path_str
+        with fsspec.open(path_str, "rb") as src:
+            raw = src.read()
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"RF-DETR bridge_model.json is not valid JSON: {model_path!r}") from exc
+        if isinstance(data, dict):
+            checkpoint = data.get("checkpoint")
+            if isinstance(checkpoint, str) and checkpoint.strip():
+                return checkpoint.strip()
+        parent = clean.rsplit("/", 1)[0]
+        return f"{parent}/model.pth"
 
     @staticmethod
     def _materialize_weights(model_path: Union[str, Path]) -> Path:
-        path = Path(model_path) if not isinstance(model_path, Path) else model_path
-        path_str = str(model_path)
+        path_str = RFDETRRuntime._resolve_weights_uri(model_path)
+        path = Path(path_str)
         if path.exists():
             return path
         if "://" in path_str:
@@ -195,27 +259,29 @@ class RFDETRRuntime(DetectionRuntime):
         raise FileNotFoundError(f"RF-DETR model_path not found: {model_path!r}")
 
     def _class_names_from_model(self) -> Optional[np.ndarray]:
-        names = getattr(self.model, "class_names", None)
+        names = self.model.class_names
         if names is None:
             return None
         if isinstance(names, dict):
             return np.array([names[idx] for idx in sorted(names)])
         return np.array(list(names))
 
-    def _label_for_class_id(self, cid: int) -> str:
-        """Map RF-DETR class_id to a label.
+    def _resolve_class_id_to_name(self) -> Dict[int, str]:
+        """Build class_id → name map (0-based for fine-tunes; rfdetr layout when available)."""
+        if self.class_names is None:
+            return {}
+        try:
+            from rfdetr.utilities.class_names import prediction_labels
 
-        Datapipe GT→COCO uses 1-based category ids, and fine-tuned RF-DETR typically
-        emits those. Prefer 1-based mapping; fall back to 0-based for contiguous heads.
-        """
-        assert self.class_names is not None
-        names = self.class_names
+            return {int(cid): str(name) for cid, name in prediction_labels(self.model).class_id_to_name.items()}
+        except Exception:
+            return {int(i): str(name) for i, name in enumerate(self.class_names)}
+
+    def _label_for_class_id(self, cid: int) -> str:
+        """Map RF-DETR class_id to a label (0-based into ``class_names`` / model map)."""
         i = int(cid)
-        n = len(names)
-        if 1 <= i <= n:
-            return str(names[i - 1])
-        if 0 <= i < n:
-            return str(names[i])
+        if i in self._class_id_to_name:
+            return self._class_id_to_name[i]
         return str(i)
 
     def _predict_one(self, image: np.ndarray, score_threshold: float) -> Tuple[
@@ -224,7 +290,7 @@ class RFDETRRuntime(DetectionRuntime):
         List[int],
         List[List[List[Tuple[int, int]]]],
     ]:
-        detections = self.model.predict(image, threshold=float(score_threshold))
+        detections = self._predict_runner().predict(image, threshold=float(score_threshold))
         boxes = getattr(detections, "xyxy", None)
         scores = getattr(detections, "confidence", None)
         class_ids = getattr(detections, "class_id", None)
