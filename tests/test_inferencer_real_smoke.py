@@ -126,7 +126,8 @@ def test_real_tensorflow_keypoints_regressor_smoke(tensorflow_module, model_arti
     )
 
     assert model_path.exists()
-    np.testing.assert_array_equal(result[0][0].keypoints, np.array([[2, 4], [6, 4]]))
+    # Keypoints stay float (no int rounding) so subpixel model outputs are preserved.
+    np.testing.assert_allclose(result[0][0].keypoints, np.array([[2.25, 4.5], [6.75, 4.5]]))
 
 
 def test_real_yolov8_detection_smoke(model_artifact_cache):
